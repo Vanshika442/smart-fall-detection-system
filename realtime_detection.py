@@ -1,184 +1,230 @@
+
 # ============================================================
-# Smart Vision-Based Fall Detection System
-# Real-Time Detection using Webcam
-# 
+# Smart Vision-Based Fall Detection System — Streamlit UI
+# PoseGuard AI 
 # ============================================================
 
+import streamlit as st
 import cv2
 import numpy as np
 import tensorflow as tf
 import mediapipe as mp
 from collections import deque
 import time
+from datetime import datetime
+import os
 
-# ─────────────────────────────────────────
-# CONFIGURATION
-# ─────────────────────────────────────────
-NORM_MIN_PATH   = r"C:\Users\adm\FallDetection_Project\norm_min.npy"
-NORM_MAX_PATH   = r"C:\Users\adm\FallDetection_Project\norm_max.npy"
-THRESHOLD_PATH  = r"C:\Users\adm\FallDetection_Project\best_threshold.npy"
-POSE_MODEL_PATH = r"C:\Users\adm\FallDetection_Project\pose_landmarker.task"
-WEIGHTS_PATH    = r"C:\Users\adm\FallDetection_Project\model_weights.weights.h5"
-SAVE_PATH       = r"C:\Users\adm\FallDetection_Project"
-
-SEQUENCE_LENGTH   = 30    # frames per sequence
-FALL_CONFIRM_SECS = 3     # seconds fall must persist before alert
-AUTO_RESET_SECS   = 5     # seconds after alert before auto-reset
-WEBCAM_INDEX      = 0     # 0 = built-in webcam
-FALL_THRESHOLD    = 0.75  # override — raised for real-world webcam
-
-# ─────────────────────────────────────────
-# LOAD MODEL
-# ─────────────────────────────────────────
-print("Loading model...")
-
-from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import (Bidirectional, LSTM, Dense,
-                                     Dropout, BatchNormalization)
-
-model = Sequential([
-    Bidirectional(LSTM(128, return_sequences=True), input_shape=(30, 99)),
-    BatchNormalization(),
-    Dropout(0.3),
-    LSTM(64, return_sequences=False),
-    BatchNormalization(),
-    Dropout(0.3),
-    Dense(64, activation='relu'),
-    Dropout(0.2),
-    Dense(32, activation='relu'),
-    Dense(2, activation='softmax')
-])
-model.build(input_shape=(None, 30, 99))
-model.load_weights(WEIGHTS_PATH)
-
-X_min     = np.load(NORM_MIN_PATH)[0]
-X_max     = np.load(NORM_MAX_PATH)[0]
-threshold = FALL_THRESHOLD   # use fixed override, not the saved 0.4
-
-print(f" Model loaded")
-print(f"   Threshold  : {threshold}")
-print(f"   Norm range : {X_min:.4f} to {X_max:.4f}")
-
-# ─────────────────────────────────────────
-# MEDIAPIPE SETUP
-# ─────────────────────────────────────────
-BaseOptions           = mp.tasks.BaseOptions
-PoseLandmarker        = mp.tasks.vision.PoseLandmarker
-PoseLandmarkerOptions = mp.tasks.vision.PoseLandmarkerOptions
-VisionRunningMode     = mp.tasks.vision.RunningMode
-
-options = PoseLandmarkerOptions(
-    base_options=BaseOptions(model_asset_path=POSE_MODEL_PATH),
-    running_mode=VisionRunningMode.IMAGE,
-    min_pose_detection_confidence=0.5
+# ────────────────────────────────────────────────────────────
+# PAGE CONFIG
+# ────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="PoseGuard AI — Fall Detection",
+    page_icon="🚨",
+    layout="wide",
+    initial_sidebar_state="expanded"
 )
-landmarker = PoseLandmarker.create_from_options(options)
-print(" MediaPipe loaded")
 
-# ─────────────────────────────────────────
+# ────────────────────────────────────────────────────────────
+# CUSTOM CSS
+# ────────────────────────────────────────────────────────────
+st.markdown("""
+<style>
+    .main { background-color: #0d1b2a; }
+    .stApp { background-color: #f8fafc; }
+
+    .header-banner {
+        background: linear-gradient(135deg, #0d1b2a 0%, #1565c0 100%);
+        padding: 24px 32px;
+        border-radius: 12px;
+        margin-bottom: 20px;
+        color: white;
+    }
+    .header-title { font-size: 28px; font-weight: 800; margin: 0; }
+    .header-sub   { font-size: 14px; color: #94a3b8; margin-top: 4px; }
+
+    .status-card {
+        padding: 20px;
+        border-radius: 12px;
+        text-align: center;
+        font-weight: 700;
+        font-size: 22px;
+        color: white;
+        margin-bottom: 12px;
+    }
+    .status-normal  { background-color: #10b981; }
+    .status-warning { background-color: #f59e0b; }
+    .status-fall    { background-color: #ef4444; animation: pulse 1s infinite; }
+
+    @keyframes pulse {
+        0%   { box-shadow: 0 0 0 0 rgba(239,68,68,0.6); }
+        70%  { box-shadow: 0 0 0 14px rgba(239,68,68,0); }
+        100% { box-shadow: 0 0 0 0 rgba(239,68,68,0); }
+    }
+
+    .metric-box {
+        background: white;
+        border-radius: 10px;
+        padding: 14px 18px;
+        border-left: 4px solid #1565c0;
+        box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+        margin-bottom: 10px;
+    }
+    .metric-label { font-size: 12px; color: #64748b; font-weight: 600; text-transform: uppercase; }
+    .metric-value { font-size: 22px; font-weight: 800; color: #1e293b; }
+
+    .alert-log-item {
+        background: #fef2f2;
+        border-left: 4px solid #ef4444;
+        padding: 10px 14px;
+        border-radius: 6px;
+        margin-bottom: 8px;
+        font-size: 13px;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# ────────────────────────────────────────────────────────────
+# HEADER
+# ────────────────────────────────────────────────────────────
+st.markdown("""
+<div class="header-banner">
+    <p class="header-title">🛡️ PoseGuard AI</p>
+    <p class="header-sub">Smart Vision-Based Fall Detection & Alert System for Home Care</p>
+</div>
+""", unsafe_allow_html=True)
+
+# ────────────────────────────────────────────────────────────
+# SESSION STATE INIT
+# ────────────────────────────────────────────────────────────
+if "running"      not in st.session_state: st.session_state.running      = False
+if "alert_log"    not in st.session_state: st.session_state.alert_log    = []
+if "model_loaded" not in st.session_state: st.session_state.model_loaded = False
+
+# ────────────────────────────────────────────────────────────
+# SIDEBAR — CONFIGURATION
+# ────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.markdown("## ⚙️ Configuration")
+
+    # ── Model Paths ──────────────────────────────────────────
+    st.markdown("### 📁 Model Paths")
+    BASE_PATH = st.text_input(
+        "Project folder path",
+        value=r"C:\Users\adm\FallDetection_Project"
+    )
+    NORM_MIN_PATH   = os.path.join(BASE_PATH, "norm_min.npy")
+    NORM_MAX_PATH   = os.path.join(BASE_PATH, "norm_max.npy")
+    POSE_MODEL_PATH = os.path.join(BASE_PATH, "pose_landmarker.task")
+    WEIGHTS_PATH    = os.path.join(BASE_PATH, "model_weights.weights.h5")
+    SAVE_PATH       = BASE_PATH
+
+    # ── Detection Settings ───────────────────────────────────
+    st.markdown("### 🎯 Detection Settings")
+    WEBCAM_INDEX         = st.number_input("Camera index", value=0, min_value=0, max_value=5)
+    SEQUENCE_LENGTH      = st.number_input("Sequence length (frames)", value=30, min_value=10, max_value=60)
+    FALL_CONFIRM_SECS    = st.slider("Fall confirm duration (sec)", 1.0, 6.0, 3.0, 0.5)
+    AUTO_RESET_SECS      = st.slider("Auto-reset after alert (sec)", 3.0, 15.0, 5.0, 1.0)
+
+    st.markdown("### 📊 Detection Threshold")
+    FALL_THRESHOLD = st.slider("Fall probability threshold", 0.3, 0.95, 0.75, 0.05)
+
+    st.markdown("---")
+    st.caption("PoseGuard AI · Vanshika Mahant · SRHU Dehradun")
+
+
+# ────────────────────────────────────────────────────────────
+# LOAD MODEL (cached)
+# ────────────────────────────────────────────────────────────
+@st.cache_resource
+def load_fall_model(weights_path):
+    from tensorflow.keras.models import Sequential
+    from tensorflow.keras.layers import (Bidirectional, LSTM, Dense,
+                                         Dropout, BatchNormalization)
+    model = Sequential([
+        Bidirectional(LSTM(128, return_sequences=True), input_shape=(30, 99)),
+        BatchNormalization(),
+        Dropout(0.3),
+        LSTM(64, return_sequences=False),
+        BatchNormalization(),
+        Dropout(0.3),
+        Dense(64, activation='relu'),
+        Dropout(0.2),
+        Dense(32, activation='relu'),
+        Dense(2, activation='softmax')
+    ])
+    model.build(input_shape=(None, 30, 99))
+    model.load_weights(weights_path)
+    return model
+
+
+@st.cache_resource
+def load_pose_landmarker(model_path):
+    BaseOptions           = mp.tasks.BaseOptions
+    PoseLandmarker        = mp.tasks.vision.PoseLandmarker
+    PoseLandmarkerOptions = mp.tasks.vision.PoseLandmarkerOptions
+    VisionRunningMode     = mp.tasks.vision.RunningMode
+
+    options = PoseLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=model_path),
+        running_mode=VisionRunningMode.IMAGE,
+        min_pose_detection_confidence=0.5
+    )
+    return PoseLandmarker.create_from_options(options)
+
+
+# ────────────────────────────────────────────────────────────
 # HELPER FUNCTIONS
-# ─────────────────────────────────────────
-def normalize(kp):
-    return (kp - X_min) / (X_max - X_min)
+# ────────────────────────────────────────────────────────────
+def normalize(kp, x_min, x_max):
+    return (kp - x_min) / (x_max - x_min)
 
 
 def check_body_geometry(keypoints_99):
-    """
-    Geometric rule-based second filter.
-    Checks if body landmarks match a fallen posture.
-    Returns (is_fall: bool, reason: str)
-    """
     if np.all(keypoints_99 == 0):
         return False, "no-detection"
 
     kp = keypoints_99.reshape(33, 3)
-
-    # Landmark indices
-    NOSE           = 0
-    LEFT_SHOULDER  = 11
-    RIGHT_SHOULDER = 12
-    LEFT_HIP       = 23
-    RIGHT_HIP      = 24
-    LEFT_KNEE      = 25
-    RIGHT_KNEE     = 26
-    LEFT_ANKLE     = 27
-    RIGHT_ANKLE    = 28
+    NOSE, L_SH, R_SH   = 0, 11, 12
+    L_HIP, R_HIP        = 23, 24
+    L_KNEE, R_KNEE      = 25, 26
+    L_ANKLE, R_ANKLE    = 27, 28
 
     def visible(idx):
-        """Check if landmark has non-zero coordinates"""
         return not np.all(kp[idx] == 0)
 
-    # Y coordinates (0=top, 1=bottom of frame)
-    nose_y      = kp[NOSE][1]
-    l_shoulder_y = kp[LEFT_SHOULDER][1]
-    r_shoulder_y = kp[RIGHT_SHOULDER][1]
-    shoulder_y  = (l_shoulder_y + r_shoulder_y) / 2
-    l_hip_y     = kp[LEFT_HIP][1]
-    r_hip_y     = kp[RIGHT_HIP][1]
-    hip_y       = (l_hip_y + r_hip_y) / 2
+    nose_y     = kp[NOSE][1]
+    shoulder_y = (kp[L_SH][1]  + kp[R_SH][1])  / 2
+    hip_y      = (kp[L_HIP][1] + kp[R_HIP][1]) / 2
+    l_sh_x, r_sh_x = kp[L_SH][0], kp[R_SH][0]
 
-    # X coordinates
-    l_shoulder_x = kp[LEFT_SHOULDER][0]
-    r_shoulder_x = kp[RIGHT_SHOULDER][0]
-    l_hip_x      = kp[LEFT_HIP][0]
-    r_hip_x      = kp[RIGHT_HIP][0]
-
-    # ── Check 1: Body is HORIZONTAL ──
-    # Vertical distance between shoulder and hip is very small
-    # In standing: shoulder_y much less than hip_y (big gap)
-    # In fallen:   shoulder_y ≈ hip_y (small gap)
-    vert_gap = abs(hip_y - shoulder_y)
-    is_horizontal = vert_gap < 0.15
-
-    # ── Check 2: Shoulders are WIDER than tall ──
-    # In a fall, person lies sideways — shoulders spread horizontally
-    shoulder_width = abs(l_shoulder_x - r_shoulder_x)
-    body_height    = vert_gap
-    wide_body = shoulder_width > body_height * 1.5 if body_height > 0 else False
-
-    # ── Check 3: Head dropped to hip level ──
-    head_hip_gap = abs(nose_y - hip_y)
-    head_dropped = head_hip_gap < 0.15
-
-    # ── Check 4: Lower body not visible ──
-    knees_missing  = (not visible(LEFT_KNEE)) and (not visible(RIGHT_KNEE))
-    ankles_missing = (not visible(LEFT_ANKLE)) and (not visible(RIGHT_ANKLE))
-    lower_body_gone = knees_missing and ankles_missing
-
-    # ── Check 5: Hip higher than shoulders (upside down fall) ──
+    vert_gap            = abs(hip_y - shoulder_y)
+    is_horizontal       = vert_gap < 0.15
+    shoulder_width      = abs(l_sh_x - r_sh_x)
+    wide_body           = shoulder_width > vert_gap * 1.5 if vert_gap > 0 else False
+    head_dropped        = abs(nose_y - hip_y) < 0.15
+    lower_body_gone     = (not visible(L_KNEE) and not visible(R_KNEE)
+                           and not visible(L_ANKLE) and not visible(R_ANKLE))
     hip_above_shoulders = hip_y < shoulder_y - 0.05
 
-    # Count how many fall indicators are active
-    fall_indicators = sum([
-        is_horizontal,
-        wide_body,
-        head_dropped,
-        lower_body_gone,
-        hip_above_shoulders
-    ])
-
-    # Need at least 2 indicators to confirm fall geometry
+    fall_indicators = sum([is_horizontal, wide_body, head_dropped,
+                           lower_body_gone, hip_above_shoulders])
     is_fall = fall_indicators >= 2
 
     reasons = []
-    if is_horizontal:    reasons.append("horizontal")
-    if wide_body:        reasons.append("wide-body")
-    if head_dropped:     reasons.append("head-drop")
-    if lower_body_gone:  reasons.append("no-lower-body")
+    if is_horizontal:       reasons.append("horizontal")
+    if wide_body:           reasons.append("wide-body")
+    if head_dropped:        reasons.append("head-drop")
+    if lower_body_gone:     reasons.append("no-lower-body")
     if hip_above_shoulders: reasons.append("hip-above-shoulder")
 
-    reason_str = "+".join(reasons) if reasons else "none"
-    return is_fall, reason_str
+    return is_fall, ("+".join(reasons) if reasons else "none")
 
 
 def draw_skeleton(frame, result):
-    """Draw pose skeleton on frame."""
     if not result.pose_landmarks or len(result.pose_landmarks) == 0:
         return frame
-
     h, w = frame.shape[:2]
     landmarks = result.pose_landmarks[0]
-
     connections = [
         (0,1),(1,2),(2,3),(3,7),(0,4),(4,5),(5,6),(6,8),
         (9,10),(11,12),(11,13),(13,15),(15,17),(15,19),(17,19),
@@ -186,290 +232,249 @@ def draw_skeleton(frame, result):
         (11,23),(12,24),(23,24),(23,25),(24,26),
         (25,27),(26,28),(27,29),(28,30),(29,31),(30,32),(27,31),(28,32)
     ]
-
-    for start_idx, end_idx in connections:
-        if start_idx < len(landmarks) and end_idx < len(landmarks):
-            x1 = int(landmarks[start_idx].x * w)
-            y1 = int(landmarks[start_idx].y * h)
-            x2 = int(landmarks[end_idx].x * w)
-            y2 = int(landmarks[end_idx].y * h)
-            cv2.line(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-
+    for s_idx, e_idx in connections:
+        if s_idx < len(landmarks) and e_idx < len(landmarks):
+            x1 = int(landmarks[s_idx].x * w)
+            y1 = int(landmarks[s_idx].y * h)
+            x2 = int(landmarks[e_idx].x * w)
+            y2 = int(landmarks[e_idx].y * h)
+            cv2.line(frame, (x1, y1), (x2, y2), (0, 255, 150), 2)
     for lm in landmarks:
-        cx = int(lm.x * w)
-        cy = int(lm.y * h)
-        cv2.circle(frame, (cx, cy), 4, (0, 0, 255), -1)
-
+        cv2.circle(frame, (int(lm.x * w), int(lm.y * h)), 4, (255, 80, 80), -1)
     return frame
 
 
-def draw_ui(frame, fall_prob, frame_count,
-            model_fall, geo_fall, geo_reason,
-            both_confirmed, fall_start_time,
-            alert_active, countdown_active):
-    """Draw all UI elements on frame."""
-    h, w = frame.shape[:2]
-
-    # ── Status bar ──
-    # Green  = Normal
-    # Orange = Model says fall but geometry not confirmed yet
-    # Red    = Both confirmed — FALL
-    if both_confirmed or alert_active:
-        status_color = (0, 0, 220)      # Red
-        status_text  = "!! FALL DETECTED !!"
-    elif model_fall:
-        status_color = (0, 140, 255)    # Orange — model triggered, geometry not yet
-        status_text  = "WARNING: Possible Fall..."
-    else:
-        status_color = (0, 150, 0)      # Green
-        status_text  = "NORMAL"
-
-    cv2.rectangle(frame, (0, 0), (w, 60), status_color, -1)
-    cv2.putText(frame, status_text, (15, 43),
-                cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3)
-
-    # ── Fall probability bar ──
-    bar_x, bar_y, bar_w, bar_h = 15, 72, 260, 18
-    cv2.rectangle(frame, (bar_x, bar_y),
-                  (bar_x + bar_w, bar_y + bar_h), (50, 50, 50), -1)
-    fill      = int(bar_w * min(fall_prob, 1.0))
-    bar_color = (0, 0, 255) if fall_prob >= threshold else (0, 200, 100)
-    if fill > 0:
-        cv2.rectangle(frame, (bar_x, bar_y),
-                      (bar_x + fill, bar_y + bar_h), bar_color, -1)
-    cv2.rectangle(frame, (bar_x, bar_y),
-                  (bar_x + bar_w, bar_y + bar_h), (200, 200, 200), 1)
-
-    # Threshold marker on bar
-    thresh_x = bar_x + int(bar_w * threshold)
-    cv2.line(frame, (thresh_x, bar_y),
-             (thresh_x, bar_y + bar_h), (255, 255, 0), 2)
-
-    cv2.putText(frame, f"Fall Prob: {fall_prob:.2f}  (threshold={threshold})",
-                (bar_x, bar_y - 4),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
-
-    # ── Buffer info ──
-    buf = min(frame_count, SEQUENCE_LENGTH)
-    cv2.putText(frame, f"Buffer: {buf}/{SEQUENCE_LENGTH}",
-                (15, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 200, 200), 1)
-
-    # ── Geometry status ──
-    geo_color = (0, 0, 255) if geo_fall else (0, 220, 0)
-    geo_label = f"Geometry: {'FALL (' + geo_reason + ')' if geo_fall else 'OK'}"
-    cv2.putText(frame, geo_label, (15, 128),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.48, geo_color, 1)
-
-    # ── Model status ──
-    mdl_color = (0, 0, 255) if model_fall else (0, 220, 0)
-    mdl_label = f"Model: {'FALL' if model_fall else 'Normal'} ({fall_prob:.2f})"
-    cv2.putText(frame, mdl_label, (15, 148),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.48, mdl_color, 1)
-
-    # ── Countdown ──
-    if countdown_active and fall_start_time is not None and not alert_active:
-        elapsed   = time.time() - fall_start_time
-        remaining = max(0.0, FALL_CONFIRM_SECS - elapsed)
-        cv2.putText(frame, f"Confirming fall... {remaining:.1f}s remaining",
-                    (15, 170),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
-
-    # ── Alert box at bottom ──
-    if alert_active:
-        cv2.rectangle(frame, (0, h - 65), (w, h), (0, 0, 180), -1)
-        cv2.putText(frame, "ALERT TRIGGERED — Fall Confirmed!",
-                    (10, h - 35),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
-        cv2.putText(frame, "Screenshot saved to FallDetection_Project folder",
-                    (10, h - 12),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 255), 1)
-
-    # ── Controls ──
-    cv2.putText(frame, "Q: Quit | R: Reset Alert",
-                (w - 225, h - 8),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1)
-
-    return frame
-
-
-def trigger_alert(frame):
-    """Save screenshot and print alert."""
+def trigger_alert(frame, save_path):
     timestamp       = time.strftime("%Y%m%d_%H%M%S")
-    screenshot_path = f"{SAVE_PATH}\\fall_{timestamp}.jpg"
-    saved = cv2.imwrite(screenshot_path, frame)
-    print(f"\n FALL ALERT TRIGGERED!")
-    if saved:
-        print(f"   Screenshot saved: {screenshot_path}")
-    else:
-        print(f"    Screenshot FAILED to save at: {screenshot_path}")
-    print(f"   (Twilio SMS — not configured yet)\n")
+    screenshot_path = os.path.join(save_path, f"fall_{timestamp}.jpg")
+    cv2.imwrite(screenshot_path, frame)
     return screenshot_path
 
 
-# ─────────────────────────────────────────
-# MAIN DETECTION LOOP
-# ─────────────────────────────────────────
-def main():
-    cap = cv2.VideoCapture(WEBCAM_INDEX)
+# ────────────────────────────────────────────────────────────
+# MAIN LAYOUT
+# ────────────────────────────────────────────────────────────
+col_video, col_status = st.columns([2.2, 1])
 
-    if not cap.isOpened():
-        print(" Cannot open webcam.")
-        return
+with col_video:
+    st.markdown("### 📹 Live Camera Feed")
+    video_placeholder = st.empty()
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    btn_col1, btn_col2 = st.columns(2)
+    with btn_col1:
+        start_btn = st.button("▶️ Start Detection", type="primary")
+    with btn_col2:
+        stop_btn = st.button("⏹️ Stop Detection")
 
-    print("\n Webcam opened")
-    print(f"   Threshold      : {threshold}")
-    print(f"   Confirm time   : {FALL_CONFIRM_SECS}s")
-    print(f"   Buffer length  : {SEQUENCE_LENGTH} frames")
-    print(f"\n▶  Running... Press Q to quit\n")
+with col_status:
+    st.markdown("### 📊 Live Status")
+    status_placeholder   = st.empty()
+    prob_metric_ph       = st.empty()
+    prob_progress_ph     = st.empty()
+    geo_placeholder      = st.empty()
+    timer_placeholder    = st.empty()
 
-    # ── State variables ──
-    frame_buffer      = deque(maxlen=SEQUENCE_LENGTH)
-    frame_count       = 0
-    fall_prob         = 0.0
-    model_fall        = False
-    geo_fall          = False
-    geo_reason        = "none"
-    both_confirmed    = False
-    fall_start_time   = None
-    countdown_active  = False
-    alert_active      = False
-    alert_sent        = False
-    last_kp           = np.zeros(99)
-    normal_streak     = 0            # consecutive normal frames after countdown starts
-    NORMAL_STREAK_NEEDED = 10        # need 10 straight normal frames to reset countdown
+    st.markdown("### 🔔 Alert Log")
+    log_placeholder = st.empty()
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            print("Failed to read frame")
-            break
 
-        frame_count += 1
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+def render_alert_log():
+    if not st.session_state.alert_log:
+        log_placeholder.info("No alerts triggered yet.")
+    else:
+        html = ""
+        for entry in reversed(st.session_state.alert_log[-5:]):
+            html += f'<div class="alert-log-item">🚨 {entry}</div>'
+        log_placeholder.markdown(html, unsafe_allow_html=True)
 
-        # ── Extract keypoints ──
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
-        result   = landmarker.detect(mp_image)
 
-        kp_raw = np.zeros(99)
-        if result.pose_landmarks and len(result.pose_landmarks) > 0:
-            raw = []
-            for landmark in result.pose_landmarks[0]:
-                raw.extend([landmark.x, landmark.y, landmark.z])
-            kp_raw = np.array(raw)
-            last_kp = kp_raw.copy()   # save for geometry check
+render_alert_log()
 
-        kp_normalized = normalize(kp_raw)
-        frame_buffer.append(kp_normalized)
+# ────────────────────────────────────────────────────────────
+# START / STOP LOGIC
+# ────────────────────────────────────────────────────────────
+if start_btn:
+    st.session_state.running = True
+if stop_btn:
+    st.session_state.running = False
 
-        # ── Draw skeleton ──
-        frame = draw_skeleton(frame, result)
+# ────────────────────────────────────────────────────────────
+# DETECTION LOOP
+# ────────────────────────────────────────────────────────────
+if st.session_state.running:
 
-        # ── Run model when buffer full ──
-        if len(frame_buffer) == SEQUENCE_LENGTH:
-            sequence   = np.array(frame_buffer)[np.newaxis, :, :]
-            pred       = model.predict(sequence, verbose=0)
-            fall_prob  = float(pred[0][1])
-            model_fall = fall_prob >= threshold
+    if not os.path.exists(WEIGHTS_PATH):
+        st.error(f"❌ Model weights not found: {WEIGHTS_PATH}")
+        st.session_state.running = False
+    elif not os.path.exists(POSE_MODEL_PATH):
+        st.error(f"❌ Pose model not found: {POSE_MODEL_PATH}")
+        st.session_state.running = False
+    else:
+        model      = load_fall_model(WEIGHTS_PATH)
+        landmarker = load_pose_landmarker(POSE_MODEL_PATH)
+        X_min      = np.load(NORM_MIN_PATH)[0]
+        X_max      = np.load(NORM_MAX_PATH)[0]
 
-            # ── Geometry check on latest raw keypoints ──
-            geo_fall, geo_reason = check_body_geometry(last_kp)
+        cap = cv2.VideoCapture(int(WEBCAM_INDEX))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
-            # ── Both must agree ──
-            both_confirmed = model_fall and geo_fall
+        if not cap.isOpened():
+            st.error("❌ Cannot open webcam. Check camera index.")
+            st.session_state.running = False
+        else:
+            # ── State variables ──────────────────────────────
+            frame_buffer         = deque(maxlen=int(SEQUENCE_LENGTH))
+            fall_prob            = 0.0
+            model_fall           = False
+            geo_fall             = False
+            geo_reason           = "none"
+            both_confirmed       = False
+            fall_start_time      = None
+            countdown_active     = False
+            alert_active         = False
+            alert_sent           = False
+            alert_time           = None
+            last_kp              = np.zeros(99)
+            normal_streak        = 0
+            NORMAL_STREAK_NEEDED = 10
 
-            # ── Fall state machine ──
-            if both_confirmed:
-                normal_streak = 0   # reset normal streak — fall is active
+            while st.session_state.running:
+                ret, frame = cap.read()
+                if not ret:
+                    st.warning("⚠️ Failed to read frame from camera.")
+                    break
 
-                if not countdown_active:
-                    # First frame both agree — START countdown
-                    countdown_active = True
-                    fall_start_time  = time.time()
-                    alert_sent       = False
-                    print(f"⚠  Fall detected! Prob={fall_prob:.3f} | "
-                          f"Geometry={geo_reason} — confirming for {FALL_CONFIRM_SECS}s...")
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                mp_image  = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
+                result    = landmarker.detect(mp_image)
 
-                # Countdown is running — check if time completed
-                elapsed = time.time() - fall_start_time
-                if elapsed >= FALL_CONFIRM_SECS and not alert_sent:
-                    alert_active = True
-                    alert_sent   = True
-                    alert_time        = None 
-                    trigger_alert(frame)
+                # ── Extract keypoints ────────────────────────
+                kp_raw = np.zeros(99)
+                if result.pose_landmarks and len(result.pose_landmarks) > 0:
+                    raw = []
+                    for lm in result.pose_landmarks[0]:
+                        raw.extend([lm.x, lm.y, lm.z])
+                    kp_raw  = np.array(raw)
+                    last_kp = kp_raw.copy()
 
-            else:
-                # Model OR geometry says normal
-                if countdown_active and not alert_sent:
-                    # Countdown in progress — don't reset immediately
-                    # Wait for NORMAL_STREAK_NEEDED consecutive normal frames
-                    normal_streak += 1
-                    if normal_streak >= NORMAL_STREAK_NEEDED:
-                        reason = "model-normal" if not model_fall else "geometry-normal"
-                        print(f"✓  Reset — {reason} | prob={fall_prob:.3f}")
+                kp_norm = normalize(kp_raw, X_min, X_max)
+                frame_buffer.append(kp_norm)
+                frame = draw_skeleton(frame, result)
+
+                # ── Run model when buffer full ───────────────
+                if len(frame_buffer) == int(SEQUENCE_LENGTH):
+                    sequence   = np.array(frame_buffer)[np.newaxis, :, :]
+                    pred       = model.predict(sequence, verbose=0)
+                    fall_prob  = float(pred[0][1])
+                    model_fall = fall_prob >= FALL_THRESHOLD
+
+                    geo_fall, geo_reason = check_body_geometry(last_kp)
+                    both_confirmed       = model_fall and geo_fall
+
+                    if both_confirmed:
+                        normal_streak = 0
+                        if not countdown_active:
+                            countdown_active = True
+                            fall_start_time  = time.time()
+                            alert_sent       = False
+
+                        elapsed = time.time() - fall_start_time
+                        if elapsed >= FALL_CONFIRM_SECS and not alert_sent:
+                            alert_active = True
+                            alert_sent   = True
+                            alert_time   = time.time()
+                            screenshot   = trigger_alert(frame, SAVE_PATH)
+
+                            log_entry = (
+                                f"{datetime.now().strftime('%H:%M:%S')} — "
+                                f"Fall confirmed (prob={fall_prob:.2f}, geo={geo_reason})"
+                            )
+                            st.session_state.alert_log.append(log_entry)
+
+                    else:
+                        if countdown_active and not alert_sent:
+                            normal_streak += 1
+                            if normal_streak >= NORMAL_STREAK_NEEDED:
+                                countdown_active = False
+                                fall_start_time  = None
+                                normal_streak    = 0
+                                alert_active     = False
+                        elif not alert_sent:
+                            countdown_active = False
+                            fall_start_time  = None
+                            normal_streak    = 0
+                            alert_active     = False
+
+                # ── Auto reset ───────────────────────────────
+                if alert_sent and alert_active and alert_time is not None:
+                    if time.time() - alert_time >= AUTO_RESET_SECS:
+                        alert_active     = False
+                        alert_sent       = False
+                        alert_time       = None
                         countdown_active = False
                         fall_start_time  = None
                         normal_streak    = 0
-                        alert_active     = False
-                    # else: keep countdown running — ignore brief normal flash
-                elif not alert_sent:
-                    # No countdown active — clean reset
-                    countdown_active = False
-                    fall_start_time  = None
-                    normal_streak    = 0
-                    alert_active     = False
+                        both_confirmed   = False
 
-        # ── AUTO RESET after alert ──
-        # If alert was triggered, auto reset after AUTO_RESET_SECS seconds
-        if alert_sent and alert_active:
-            if alert_time is None:
-                alert_time = time.time()
-            elif time.time() - alert_time >= AUTO_RESET_SECS:
-                print(f"🔄 Auto-reset after {AUTO_RESET_SECS}s")
-                alert_active     = False
-                alert_sent       = False
-                alert_time       = None
-                countdown_active = False
-                fall_start_time  = None
-                normal_streak    = 0
-                model_fall       = False
-                geo_fall         = False
-                both_confirmed   = False
+                # ── Video frame ──────────────────────────────
+                frame_display = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                video_placeholder.image(frame_display, channels="RGB",
+                                        use_column_width=True)
 
-        # ── Draw UI ──
-        frame = draw_ui(
-            frame, fall_prob, frame_count,
-            model_fall, geo_fall, geo_reason,
-            both_confirmed, fall_start_time,
-            alert_active, countdown_active
-        )
+                # ── Status card ──────────────────────────────
+                if both_confirmed or alert_active:
+                    status_placeholder.markdown(
+                        '<div class="status-card status-fall">🚨 FALL DETECTED</div>',
+                        unsafe_allow_html=True)
+                elif model_fall:
+                    status_placeholder.markdown(
+                        '<div class="status-card status-warning">⚠️ Possible Fall...</div>',
+                        unsafe_allow_html=True)
+                else:
+                    status_placeholder.markdown(
+                        '<div class="status-card status-normal">✅ NORMAL</div>',
+                        unsafe_allow_html=True)
 
-        # ── Show ──
-        cv2.imshow("Smart Fall Detection System — Vanshika | SRHU", frame)
+                # ── Fall probability ─────────────────────────
+                prob_metric_ph.markdown(f"""
+                <div class="metric-box">
+                    <div class="metric-label">Fall Probability</div>
+                    <div class="metric-value">{fall_prob*100:.1f}%</div>
+                </div>
+                """, unsafe_allow_html=True)
+                prob_progress_ph.progress(min(fall_prob, 1.0))
 
-        # ── Keys ──
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord('q'):
-            print("\n👋 Exiting...")
-            break
-        elif key == ord('r'):
-            alert_active     = False
-            alert_sent       = False
-            countdown_active = False
-            fall_start_time  = None
-            model_fall       = False
-            geo_fall         = False
-            both_confirmed   = False
-            print("🔄 Alert reset")
+                # ── Geometry check ───────────────────────────
+                geo_placeholder.markdown(f"""
+                <div class="metric-box">
+                    <div class="metric-label">Geometry Check</div>
+                    <div class="metric-value" style="font-size:15px;">
+                        {'⚠️ FALL — ' + geo_reason if geo_fall else '✅ OK'}
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
 
-    cap.release()
-    cv2.destroyAllWindows()
-    landmarker.close()
-    print("System stopped cleanly")
+                # ── Countdown timer ──────────────────────────
+                if countdown_active and fall_start_time is not None and not alert_active:
+                    elapsed   = time.time() - fall_start_time
+                    remaining = max(0.0, FALL_CONFIRM_SECS - elapsed)
+                    timer_placeholder.markdown(f"""
+                    <div class="metric-box" style="border-left-color:#f59e0b;">
+                        <div class="metric-label">Confirming Fall In</div>
+                        <div class="metric-value">{remaining:.1f}s</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                else:
+                    timer_placeholder.empty()
 
+                render_alert_log()
+                time.sleep(0.03)
 
-if __name__ == "__main__":
-    main()
+            cap.release()
+
+else:
+    video_placeholder.info("📷 Camera is off. Click 'Start Detection' to begin monitoring.")
+    status_placeholder.markdown(
+        '<div class="status-card" style="background-color:#94a3b8;">⏸️ STANDBY</div>',
+        unsafe_allow_html=True)
